@@ -237,7 +237,7 @@ class Handler(BaseHTTPRequestHandler):
                 for t in overdue]
         listing = table(["Задача", "Проект", "Исполнитель", "Срок", "Статус"], rows) if rows else '<p>Просроченных задач нет.</p>'
         self.page("Отчёт по задачам",
-                  f'<h1>Отчёт по задачам</h1><p class="muted">На {show_date(today)} по доступным проектам</p>'
+                  f'<h1>Отчёт по задачам</h1><p class="muted">На {show_date(today.isoformat())} по доступным проектам</p>'
                   f'<section class="summary"><h2>Задачи по статусам</h2><div class="grid">{cards}</div></section>'
                   f'<h2>Просроченные задачи <span class="overdue">({len(overdue)})</span></h2>{listing}')
 

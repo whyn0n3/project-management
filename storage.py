@@ -155,7 +155,7 @@ def report_tasks(db, user, today):
     counts = {code: sum(task["status"] == code for task in tasks) for code in STATUSES}
     overdue = [
         task for task in tasks
-        if task["status"] != "done" and task["due_date"] <= today.isoformat()
+        if task["status"] != "done" and task["due_date"] < today.isoformat()
     ]
     return counts, overdue
 
