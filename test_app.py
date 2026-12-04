@@ -88,7 +88,11 @@ class Acceptance(unittest.TestCase):
                 "priority": "high", "status": "todo",
             })
             self.assertEqual(status, 200)
-            row = re.search(r"<tr>[^<]*<td><strong>Собрать презентацию</strong>.*?</tr>", body)[0]
+            row = next(
+                (row for row in body.split("</tr>") if "<strong>Собрать презентацию</strong>" in row),
+                "",
+            )
+            self.assertTrue(row, "Новая задача отсутствует в таблице")
             for value in ("Анна Белова", "07.12.2026", "Высокий", 'value="todo" selected'):
                 self.assertIn(value, row)
 

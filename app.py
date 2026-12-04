@@ -1,5 +1,6 @@
 """Local web prototype. Run with Python 3.10+ without external packages."""
 import argparse
+from collections import Counter
 from datetime import date
 from html import escape
 from http import HTTPStatus
@@ -28,17 +29,37 @@ def select(name, label, choices, current=""):
         f'<option value="{escape(str(value))}" {"selected" if str(value) == str(current) else ""}>'
         f'{escape(text)}</option>' for value, text in choices
     )
-    return f'<select aria-label="{label}" name="{name}" required>{options}</select>'
+    return f'<select aria-label="{escape(label)}" name="{name}" required>{options}</select>'
 
 
-def table(headings, rows):
-    header = "".join(f'<th scope="col">{escape(heading)}</th>' for heading in headings)
-    body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows)
-    return f'<div class="scroll"><table><thead><tr>{header}</tr></thead><tbody>{body}</tbody></table></div>'
+def table(headings, rows, kind, label):
+    header = "".join(
+        f'<th role="columnheader" scope="col">{escape(heading)}</th>' for heading in headings
+    )
+    body = []
+    for row in rows:
+        cells = "".join(
+            f'<td role="cell"><span class="cell-label" aria-hidden="true">{escape(heading)}</span>{cell}</td>'
+            for heading, cell in zip(headings, row, strict=True)
+        )
+        body.append(f'<tr role="row">{cells}</tr>')
+    return (
+        f'<table class="records {kind}" role="table" aria-label="{escape(label)}">'
+        f'<thead role="rowgroup"><tr role="row">{header}</tr></thead>'
+        f'<tbody role="rowgroup">{"".join(body)}</tbody></table>'
+    )
 
 
 def show_date(iso):
     return date.fromisoformat(iso).strftime("%d.%m.%Y")
+
+
+def date_label(iso):
+    return f'<time datetime="{iso}">{show_date(iso)}</time>'
+
+
+def progress_bar(count, total):
+    return f'<progress aria-hidden="true" value="{count}" max="{max(total, 1)}"></progress>'
 
 
 def tag(value, labels):
@@ -113,21 +134,33 @@ class Handler(BaseHTTPRequestHandler):
         return f'<input type="hidden" name="csrf" value="{self.csrf}">'
 
     def page(self, title, content, status=HTTPStatus.OK):
+        brand = '<span class="brand">Проектный журнал</span>'
+        navigation = ""
         account = ""
         if self.user:
             name = escape(self.user["display_name"])
             role = ROLES[self.user["role"]]
-            account = (
-                '<nav aria-label="Разделы"><a href="/">Проекты</a><a href="/report">Отчёт</a></nav>'
-                f'<div class="account"><span>{name} · {role}</span>'
-                f'<form method="post" action="/logout">{self.csrf_field()}'
-                '<button class="secondary">Выйти</button></form></div>'
+            path = urlsplit(self.path).path
+            project_current = ' aria-current="location"' if path.startswith("/project/") else ""
+            if path in ("/", "/login"):
+                project_current = ' aria-current="page"'
+            report_current = ' aria-current="page"' if path == "/report" else ""
+            navigation = (
+                f'<nav class="sections" aria-label="Разделы"><a href="/"{project_current}>Проекты</a>'
+                f'<a href="/report"{report_current}>Отчёт</a></nav>'
             )
+            account = (
+                f'<div class="account"><span class="identity"><strong>{name}</strong><small>{role}</small></span>'
+                f'<form method="post" action="/logout">{self.csrf_field()}'
+                '<button class="sign-out">Выйти</button></form></div>'
+            )
+        mode = "workspace" if self.user else "auth"
         self.send(status, f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{escape(title)} — Управление проектами</title><link rel="stylesheet" href="/style.css"></head>
-<body><header class="top"><div class="bar"><span class="brand">Управление проектами</span>{account}</div></header>
-<main>{content}</main></body></html>""")
+<title>{escape(title)} | Проектный журнал</title><link rel="stylesheet" href="/style.css"></head>
+<body class="{mode}"><a class="skip" href="#content">К содержимому</a>
+<header class="top"><div class="bar">{brand}{navigation}{account}</div></header>
+<main id="content" tabindex="-1">{content}</main></body></html>""")
 
     def login_page(self, error=""):
         self.form_page("Вход в систему", "/login", """
@@ -138,27 +171,44 @@ class Handler(BaseHTTPRequestHandler):
     def form_page(self, heading, action, fields, submit, back="", error="", login=False):
         alert = f'<p class="error" role="alert">{escape(error)}</p>' if error else ""
         cancel = f'<a href="{back}">Отмена</a>' if back else ""
-        classes = "panel login" if login else "panel entry"
-        self.page(heading, f'<div class="{classes}"><h1>{heading}</h1>{alert}'
-                           f'<form class="fields" method="post" action="{action}">{self.csrf_field()}{fields}'
+        classes = "entry login" if login else "entry"
+        self.page(heading, f'<div class="{classes}"><h1>{heading}</h1>'
+                           f'<form class="fields" method="post" action="{action}">{self.csrf_field()}{alert}{fields}'
                            f'<div class="actions"><button>{submit}</button>{cancel}</div></form></div>',
                   HTTPStatus.UNPROCESSABLE_ENTITY if error else HTTPStatus.OK)
 
     def projects(self, db):
-        cards = "".join(
-            f'<article class="panel"><h2><a href="/project/{p["id"]}">{escape(p["name"])}</a></h2>'
-            f'<p class="muted">{show_date(p["start_date"])} – {show_date(p["end_date"])}</p>'
-            f'<p>{escape(", ".join(row["display_name"] for row in store.project_people(db, p["id"])))}</p>'
-            '</article>' for p in store.list_projects(db, self.user)
-        ) or '<p>Нет доступных проектов.</p>'
+        projects = store.list_projects(db, self.user)
+        tasks = store.list_tasks(db, self.user)
+        totals = Counter(task["project_id"] for task in tasks)
+        completed = Counter(task["project_id"] for task in tasks if task["status"] == "done")
+        rows = []
+        for project in projects:
+            project_id = project["id"]
+            members = ", ".join(member["display_name"] for member in store.project_people(db, project_id))
+            done, total = completed[project_id], totals[project_id]
+            progress = (
+                f'<span class="fraction">{done} из {total}</span>{progress_bar(done, total)}'
+                if total else "Нет задач"
+            )
+            rows.append((
+                f'<a class="record-link" href="/project/{project_id}">{escape(project["name"])}</a>',
+                f'{date_label(project["start_date"])} <span class="date-separator">–</span> {date_label(project["end_date"])}',
+                escape(members),
+                progress,
+            ))
+        listing = (
+            table(["Проект", "Сроки", "Участники", "Выполнено"], rows, "project-list", "Доступные проекты")
+            if rows else '<p class="empty">У вас пока нет проектов.</p>'
+        )
         button = '<a class="button" href="/project/new">Создать проект</a>' if self.manager else ""
-        self.page("Проекты", f'<div class="heading"><h1>Проекты</h1>{button}</div>'
-                             f'<div class="project-list">{cards}</div>')
+        self.page("Проекты", f'<div class="heading"><div><h1>Проекты</h1>'
+                             f'<p class="muted">Доступно проектов: {len(projects)}</p></div>{button}</div>{listing}')
 
     def project_form(self, db, form, error=""):
         available = db.execute("SELECT id, display_name FROM users WHERE role = 'member' ORDER BY id")
         choices = "".join(
-            f'<label><input type="checkbox" name="member" value="{row["id"]}"'
+            f'<label class="choice"><input type="checkbox" name="member" value="{row["id"]}"'
             f'{" checked" if str(row["id"]) in form.get("member", []) else ""}> {escape(row["display_name"])}</label>'
             for row in available
         )
@@ -180,7 +230,7 @@ class Handler(BaseHTTPRequestHandler):
         status = select("status", "Статус", store.STATUSES.items(), one(form, "status", "todo"))
         self.form_page(
             "Новая задача", base + "/task/new",
-            f'<p class="muted">{escape(project["name"])}</p>'
+            f'<p class="form-context">Проект: {escape(project["name"])}</p>'
             + field("title", "Название задачи", one(form, "title"))
             + f'<label>Исполнитель{assignee}</label>'
             + field("due", "Срок", one(form, "due"), "date")
@@ -195,7 +245,11 @@ class Handler(BaseHTTPRequestHandler):
         if status not in store.STATUSES:
             status = ""
         tasks = store.list_tasks(db, self.user, project_id)
-        rows = [self.task_row(task, base, status) for task in tasks if not status or task["status"] == status]
+        today = self.server.clock().isoformat()
+        rows = [
+            self.task_row(task, base, status, today)
+            for task in tasks if not status or task["status"] == status
+        ]
         links = "".join(
             f'<a href="{base}{("?status=" + key) if key else ""}"'
             f'{" aria-current=page" if key == status else ""}>{text}</a>'
@@ -204,14 +258,23 @@ class Handler(BaseHTTPRequestHandler):
         button = f'<a class="button" href="{base}/task/new">Добавить задачу</a>' if self.manager else ""
         name = escape(project["name"])
         people = escape(", ".join(row["display_name"] for row in store.project_people(db, project_id)))
-        listing = table(["Задача", "Исполнитель", "Срок", "Приоритет", "Статус"], rows) if rows else '<p>Задач в списке нет.</p>'
+        if rows:
+            listing = table(["Задача", "Исполнитель", "Срок", "Приоритет", "Статус"], rows, "task-list", "Задачи проекта")
+        elif status:
+            listing = f'<p class="empty">Задач с таким статусом нет. <a href="{base}">Показать все задачи</a></p>'
+        else:
+            listing = '<p class="empty">У проекта пока нет задач.</p>'
         notice = '<p class="notice" role="status">Статус обновлён.</p>' if one(query, "updated") == "1" else ""
-        self.page(project["name"], f'<div class="heading"><div><h1>{name}</h1>'
-                  f'<p class="muted">{show_date(project["start_date"])} – {show_date(project["end_date"])}</p>'
-                  f'<p>Участники: {people}</p></div>{button}</div>{notice}'
-                  f'<h2>Задачи</h2><nav class="tabs" aria-label="Фильтр задач">{links}</nav>{listing}')
+        self.page(project["name"],
+                  '<a class="back-link" href="/"><span aria-hidden="true">←</span> К проектам</a>'
+                  f'<div class="heading project-heading"><div><h1>{name}</h1>'
+                  f'<dl class="project-meta"><div><dt>Сроки проекта</dt><dd>{date_label(project["start_date"])}'
+                  f' – {date_label(project["end_date"])}</dd></div>'
+                  f'<div><dt>Участники</dt><dd>{people}</dd></div></dl></div>{button}</div>{notice}'
+                  f'<div class="table-toolbar"><h2>Задачи</h2>'
+                  f'<nav class="tabs" aria-label="Фильтр задач">{links}</nav></div>{listing}')
 
-    def task_row(self, task, base, status):
+    def task_row(self, task, base, status, today):
         title = escape(task["title"])
         status_cell = tag(task["status"], store.STATUSES)
         if self.manager or task["assignee_id"] == self.user["id"]:
@@ -222,27 +285,40 @@ class Handler(BaseHTTPRequestHandler):
                 f'<input type="hidden" name="filter" value="{status}">{current}'
                 f'<button class="secondary" aria-label="Сохранить статус задачи {title}">Сохранить</button></form>'
             )
+        deadline = date_label(task["due_date"])
+        if task["status"] != "done" and task["due_date"] < today:
+            deadline += '<span class="deadline-note">Просрочена</span>'
         return (f"<strong>{title}</strong>", escape(task["display_name"]),
-                show_date(task["due_date"]), tag(task["priority"], store.PRIORITIES), status_cell)
+                deadline, tag(task["priority"], store.PRIORITIES), status_cell)
 
     def report(self, db):
         today = self.server.clock()
         counts, overdue = store.report_tasks(db, self.user, today)
-        cards = "".join(
-            f'<div class="panel">{store.STATUSES[key]}<strong class="metric">{count}</strong></div>'
+        total = sum(counts.values())
+        bars = "".join(
+            f'<li><div class="bar-label"><span>{store.STATUSES[key]}</span><strong class="metric">{count}</strong></div>'
+            f'{progress_bar(count, total)}</li>'
             for key, count in counts.items()
         )
-        rows = [(escape(t["title"]), escape(t["project_name"]), escape(t["display_name"]),
-                 f'<span class="overdue">{show_date(t["due_date"])}</span>', tag(t["status"], store.STATUSES))
+        rows = [(f'<strong>{escape(t["title"])}</strong>', escape(t["project_name"]), escape(t["display_name"]),
+                 date_label(t["due_date"]), tag(t["status"], store.STATUSES))
                 for t in overdue]
-        listing = table(["Задача", "Проект", "Исполнитель", "Срок", "Статус"], rows) if rows else '<p>Просроченных задач нет.</p>'
-        self.page("Отчёт по задачам",
-                  f'<h1>Отчёт по задачам</h1><p class="muted">На {show_date(today.isoformat())} по доступным проектам</p>'
-                  f'<section class="summary"><h2>Задачи по статусам</h2><div class="grid">{cards}</div></section>'
-                  f'<h2>Просроченные задачи <span class="overdue">({len(overdue)})</span></h2>{listing}')
+        listing = (
+            table(["Задача", "Проект", "Исполнитель", "Срок", "Статус"], rows, "overdue-list", "Просроченные задачи")
+            if rows else '<p class="empty">Просроченных задач нет.</p>'
+        )
+        self.page(
+            "Отчёт по задачам",
+            f'<div class="heading"><div><h1>Отчёт по задачам</h1>'
+            f'<p class="muted">На {date_label(today.isoformat())} по доступным проектам</p></div></div>'
+            f'<div class="report-layout"><section><h2>Просроченные задачи <span class="overdue">({len(overdue)})</span></h2>'
+            f'{listing}</section><section class="summary"><h2>Задачи по статусам</h2>'
+            f'<p class="muted">Всего задач: {total}</p><ul>{bars}</ul></section></div>',
+        )
 
     def reject(self, code, message):
-        self.page(message, f'<h1>{message}</h1><p><a href="/">К проектам</a></p>', code)
+        self.page(message, f'<div class="entry"><h1>{message}</h1>'
+                           '<a class="back-link" href="/">Вернуться к проектам</a></div>', code)
 
     def do_GET(self):
         url = urlsplit(self.path)
